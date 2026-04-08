@@ -1,0 +1,8 @@
+.env
+app/.env
+output/
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env.local
