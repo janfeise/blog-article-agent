@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import re
+import logging
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -17,12 +18,19 @@ load_dotenv(dotenv_path=Path(__file__).with_name(".env"))
 
 app = FastAPI(title="Blog Agent", version="1.0.0")
 
+logger = logging.getLogger("blog-agent")
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s %(levelname)s %(name)s %(message)s",
+)
+
 DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
 DEEPSEEK_BASE_URL = os.getenv("DEEPSEEK_BASE_URL", "https://api.siliconflow.cn/v1")
 WRITER_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-ai/DeepSeek-V3.2")
 PLANNER_MODEL = os.getenv("PLANNER_MODEL", "deepseek-ai/DeepSeek-R1")
 OUTPUT_DIR = Path(os.getenv("OUTPUT_DIR", "/app/output"))
 MAX_INPUT_CHARS = int(os.getenv("MAX_INPUT_CHARS", "12000"))
+MODEL_TIMEOUT_SECONDS = int(os.getenv("MODEL_TIMEOUT_SECONDS", "180"))
 
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -49,7 +57,7 @@ def build_llm(model_name: str, temperature: float) -> ChatOpenAI:
         model=model_name,
         temperature=temperature,
         max_retries=2,
-        timeout=60,
+        timeout=MODEL_TIMEOUT_SECONDS,
     )
 
 
@@ -133,20 +141,58 @@ def health_check() -> dict[str, str]:
 def generate_blog(request: BlogRequest) -> BlogResponse:
     validate_notes(request.raw_notes)
 
-    generated_outline = outline_chain.invoke({"raw_notes": request.raw_notes})
-    article_title = request.article_title or _extract_title_from_outline(generated_outline)
-    content = writer_chain.invoke(
-        {
-            "article_title": article_title,
-            "outline": generated_outline,
-            "raw_notes": request.raw_notes,
-        }
+    request_id = datetime.now().strftime("%Y%m%d%H%M%S%f")
+    logger.info(
+        "generate_blog started request_id=%s input_chars=%s planner_model=%s writer_model=%s",
+        request_id,
+        len(request.raw_notes),
+        PLANNER_MODEL,
+        WRITER_MODEL,
     )
+
+    try:
+        outline_started_at = datetime.now()
+        generated_outline = outline_chain.invoke({"raw_notes": request.raw_notes})
+        logger.info(
+            "outline generated request_id=%s elapsed_ms=%s",
+            request_id,
+            int((datetime.now() - outline_started_at).total_seconds() * 1000),
+        )
+
+        article_title = request.article_title or _extract_title_from_outline(generated_outline)
+
+        writer_started_at = datetime.now()
+        content = writer_chain.invoke(
+            {
+                "article_title": article_title,
+                "outline": generated_outline,
+                "raw_notes": request.raw_notes,
+            }
+        )
+        logger.info(
+            "content generated request_id=%s elapsed_ms=%s title=%s",
+            request_id,
+            int((datetime.now() - writer_started_at).total_seconds() * 1000),
+            article_title,
+        )
+    except Exception as exc:
+        logger.exception("blog generation failed request_id=%s error=%s", request_id, exc)
+        message = str(exc).lower()
+        if "timed out" in message or "timeout" in message:
+            raise HTTPException(
+                status_code=504,
+                detail=(
+                    f"模型请求超时，当前超时时间为 {MODEL_TIMEOUT_SECONDS} 秒。"
+                    "请尝试缩短输入内容、提升 MODEL_TIMEOUT_SECONDS，或检查 DeepSeek/SiliconFlow 网络状态。"
+                ),
+            ) from exc
+        raise HTTPException(status_code=500, detail="博客生成失败，请查看容器日志定位原因") from exc
 
     file_name = sanitize_filename(article_title)
     timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     output_path = OUTPUT_DIR / f"{timestamp}-{file_name}.md"
     output_path.write_text(content, encoding="utf-8")
+    logger.info("blog saved request_id=%s output_path=%s", request_id, output_path)
 
     return BlogResponse(
         title=article_title,
@@ -167,5 +213,32 @@ def _extract_title_from_outline(outline_text: str) -> str:
 @app.post("/generate_outline")
 def generate_outline(request: BlogRequest) -> dict[str, str]:
     validate_notes(request.raw_notes)
-    generated_outline = outline_chain.invoke({"raw_notes": request.raw_notes})
-    return {"outline": generated_outline}
+    request_id = datetime.now().strftime("%Y%m%d%H%M%S%f")
+    logger.info(
+        "generate_outline started request_id=%s input_chars=%s planner_model=%s",
+        request_id,
+        len(request.raw_notes),
+        PLANNER_MODEL,
+    )
+
+    try:
+        started_at = datetime.now()
+        generated_outline = outline_chain.invoke({"raw_notes": request.raw_notes})
+        logger.info(
+            "generate_outline finished request_id=%s elapsed_ms=%s",
+            request_id,
+            int((datetime.now() - started_at).total_seconds() * 1000),
+        )
+        return {"outline": generated_outline}
+    except Exception as exc:
+        logger.exception("outline generation failed request_id=%s error=%s", request_id, exc)
+        message = str(exc).lower()
+        if "timed out" in message or "timeout" in message:
+            raise HTTPException(
+                status_code=504,
+                detail=(
+                    f"模型请求超时，当前超时时间为 {MODEL_TIMEOUT_SECONDS} 秒。"
+                    "请尝试缩短输入内容、提升 MODEL_TIMEOUT_SECONDS，或检查 DeepSeek/SiliconFlow 网络状态。"
+                ),
+            ) from exc
+        raise HTTPException(status_code=500, detail="大纲生成失败，请查看容器日志定位原因") from exc
